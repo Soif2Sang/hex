@@ -5,6 +5,7 @@
 //!
 //! Decoding (`frames`, `probe`, `export_audio`) goes through the Media Foundation source reader.
 
+use std::cell::OnceCell;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -39,19 +40,21 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader,
-    MF_E_INVALIDSTREAMNUMBER, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSinkWriter,
+    IMFSourceReader, IMFSourceReaderEx, MF_E_INVALIDSTREAMNUMBER, MF_MT_ALL_SAMPLES_INDEPENDENT,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_PD_DURATION,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFAudioFormat_Float, MFCreateAttributes,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
-    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFStartup,
-    MFVideoArea, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32,
-    MFVideoInterlace_Progressive,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MF_XVP_DISABLE_FRC, MFAudioFormat_Float,
+    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio,
+    MFMediaType_Video, MFSTARTUP_FULL, MFStartup, MFT_CATEGORY_VIDEO_PROCESSOR, MFVideoArea,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -798,15 +801,48 @@ pub(crate) fn run_sampler(sampler: Sampler) -> Option<PathBuf> {
 // MARK: Reading movies
 
 fn reader(movie: &Path, video_processing: bool) -> Result<IMFSourceReader> {
-    media_startup();
-    let mut attributes: Option<IMFAttributes> = None;
-    unsafe { MFCreateAttributes(&mut attributes, 1) }?;
-    let attributes = attributes.context("attributes")?;
+    let attributes = reader_attributes()?;
     if video_processing {
         unsafe { attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) }?;
     }
-    unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(movie.as_os_str()), &attributes) }
+    source_reader(movie, &attributes)
+}
+
+fn reader_attributes() -> Result<IMFAttributes> {
+    media_startup();
+    let mut attributes: Option<IMFAttributes> = None;
+    unsafe { MFCreateAttributes(&mut attributes, 3) }?;
+    attributes.context("attributes")
+}
+
+fn source_reader(movie: &Path, attributes: &IMFAttributes) -> Result<IMFSourceReader> {
+    unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(movie.as_os_str()), attributes) }
         .with_context(|| format!("Could not open {}", movie.display()))
+}
+
+fn hardware_reader(movie: &Path) -> Result<IMFSourceReader> {
+    thread_local! {
+        static DEVICE_MANAGER: OnceCell<IMFDXGIDeviceManager> = const { OnceCell::new() };
+    }
+    let attributes = reader_attributes()?;
+    DEVICE_MANAGER.with(|cached| {
+        if cached.get().is_none() {
+            let gpu = Gpu::new()?;
+            let mut token = 0;
+            let mut manager = None;
+            unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager) }?;
+            let manager = manager.context("DXGI device manager")?;
+            unsafe { manager.ResetDevice(&gpu.device, token) }?;
+            let _ = cached.set(manager);
+        }
+        let manager = cached.get().context("DXGI device manager")?;
+        unsafe {
+            attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)?;
+            attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+        }
+        source_reader(movie, &attributes)
+    })
 }
 
 fn duration_100ns(reader: &IMFSourceReader) -> u64 {
@@ -868,8 +904,7 @@ struct VideoReader {
 }
 
 impl VideoReader {
-    fn open(movie: &Path) -> Result<Self> {
-        let reader = reader(movie, true)?;
+    fn open_reader(reader: IMFSourceReader, use_gpu: bool) -> Result<Self> {
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         unsafe {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
@@ -880,6 +915,9 @@ impl VideoReader {
             wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             reader.SetCurrentMediaType(stream, None, &wanted)?;
+        }
+        if use_gpu {
+            disable_frame_rate_conversion(&reader, stream)?;
         }
         let current = unsafe { reader.GetCurrentMediaType(stream) }?;
         let (width, height) = unpack(unsafe { current.GetUINT64(&MF_MT_FRAME_SIZE) }?);
@@ -1003,6 +1041,29 @@ impl VideoReader {
     }
 }
 
+fn disable_frame_rate_conversion(reader: &IMFSourceReader, stream: u32) -> Result<()> {
+    // Keep the original variable-rate timestamps when choosing screenshots.
+    let extended = reader.cast::<IMFSourceReaderEx>()?;
+    let mut index = 0;
+    loop {
+        let mut category = GUID::zeroed();
+        let mut transform = None;
+        if unsafe {
+            extended.GetTransformForStream(stream, index, Some(&mut category), &mut transform)
+        }
+        .is_err()
+        {
+            anyhow::bail!("hardware source reader did not expose a video processor");
+        }
+        if category == MFT_CATEGORY_VIDEO_PROCESSOR {
+            let transform = transform.context("video processor")?;
+            unsafe { transform.GetAttributes()?.SetUINT32(&MF_XVP_DISABLE_FRC, 1) }?;
+            return Ok(());
+        }
+        index += 1;
+    }
+}
+
 /// Walks a movie's samples (`next`, in order; `seek` jumps to the key frame before a time) and
 /// hands `emit` the one on screen at each requested time (in increasing order): the last at or
 /// before it, give or take 40 ms. A time past the end gets the last sample, and is still
@@ -1019,8 +1080,9 @@ fn on_screen_at<S>(
     let mut position: Option<u64> = None;
     for &want in times {
         let target = want.min(duration_ms.saturating_sub(1));
-        // Far ahead (or behind): seek, landing on the key frame before it.
-        if position.is_none_or(|p| target + 40 < p || target > p + 2_000) {
+        // Hex's Windows recordings typically have a keyframe about every second.
+        // Seek across larger gaps to avoid converting skipped frames to RGB.
+        if position.is_none_or(|p| target + 40 < p || target > p + 1_500) {
             seek(target.saturating_sub(40))?;
             previous = None;
             pending = None;
@@ -1096,7 +1158,29 @@ fn shrink_to_edge(frame: Decoded, max_edge: u32) -> Decoded {
 }
 
 pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<RgbaFrame>> {
-    let video = VideoReader::open(movie)?;
+    if let FrameTimes::At(requested) = times
+        && !requested.is_empty()
+        && std::env::var_os("HEX_ANNOTATE_GPU_DECODE").is_some()
+    {
+        let result = hardware_reader(movie)
+            .and_then(|reader| VideoReader::open_reader(reader, true))
+            .and_then(|video| frames_from_reader(&video, movie, &times, max_edge));
+        match result {
+            Ok(frames) if frames.len() == requested.len() => return Ok(frames),
+            Ok(_) => scrawl_log("hardware video decode did not return every requested frame"),
+            Err(error) => scrawl_log(format!("hardware video decode failed: {error:#}")),
+        }
+    }
+    let video = VideoReader::open_reader(reader(movie, true)?, false)?;
+    frames_from_reader(&video, movie, &times, max_edge)
+}
+
+fn frames_from_reader(
+    video: &VideoReader,
+    movie: &Path,
+    times: &FrameTimes,
+    max_edge: u32,
+) -> Result<Vec<RgbaFrame>> {
     let (requested, sampled): (Vec<u64>, bool) = match times {
         FrameTimes::At(times) => {
             if times.is_empty() {
@@ -1106,7 +1190,7 @@ pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<Rgba
         }
         FrameTimes::Every(ms) => (
             (0..video.duration_ms.max(1))
-                .step_by(ms.max(1) as usize)
+                .step_by((*ms).max(1) as usize)
                 .collect(),
             true,
         ),
