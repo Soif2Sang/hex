@@ -38,6 +38,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Media::MediaFoundation as mf;
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader,
     MF_E_INVALIDSTREAMNUMBER, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_BITS_PER_SAMPLE,
@@ -869,7 +870,10 @@ struct VideoReader {
 
 impl VideoReader {
     fn open(movie: &Path) -> Result<Self> {
-        let reader = reader(movie, true)?;
+        Self::from_reader(reader(movie, true)?)
+    }
+
+    fn from_reader(reader: IMFSourceReader) -> Result<Self> {
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         unsafe {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
@@ -910,6 +914,59 @@ impl VideoReader {
             height,
             aperture,
         })
+    }
+
+    fn open_gpu(movie: &Path) -> Result<Self> {
+        media_startup();
+        thread_local! {
+            static MANAGER: Result<mf::IMFDXGIDeviceManager> = (|| {
+                let gpu = Gpu::new()?;
+                let (mut token, mut manager) = (0, None);
+                unsafe { mf::MFCreateDXGIDeviceManager(&mut token, &mut manager) }?;
+                let manager = manager.context("DXGI device manager")?;
+                unsafe { manager.ResetDevice(&gpu.device, token) }?;
+                Ok(manager)
+            })();
+        }
+        let reader = MANAGER.with(|manager| {
+            let manager = manager
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            let mut attributes = None;
+            unsafe {
+                MFCreateAttributes(&mut attributes, 3)?;
+                let attributes = attributes.context("video reader attributes")?;
+                attributes.SetUnknown(&mf::MF_SOURCE_READER_D3D_MANAGER, manager)?;
+                attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+                attributes.SetUINT32(&mf::MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+                MFCreateSourceReaderFromURL(&HSTRING::from(movie.as_os_str()), &attributes)
+                    .context("hardware video reader")
+            }
+        })?;
+        let video = Self::from_reader(reader)?;
+        let extended = video.reader.cast::<mf::IMFSourceReaderEx>()?;
+        let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        // Keep the source timestamps when selecting frames from variable-rate recordings.
+        let mut index = 0;
+        loop {
+            let (mut category, mut transform) = (GUID::zeroed(), None);
+            unsafe {
+                extended.GetTransformForStream(
+                    stream,
+                    index,
+                    Some(&mut category),
+                    &mut transform,
+                )?;
+                if category == mf::MFT_CATEGORY_VIDEO_PROCESSOR {
+                    transform
+                        .context("video processor")?
+                        .GetAttributes()?
+                        .SetUINT32(&mf::MF_XVP_DISABLE_FRC, 1)?;
+                    return Ok(video);
+                }
+            }
+            index += 1;
+        }
     }
 
     fn seek(&self, ms: u64) -> Result<()> {
@@ -1020,7 +1077,7 @@ fn on_screen_at<S>(
     for &want in times {
         let target = want.min(duration_ms.saturating_sub(1));
         // Far ahead (or behind): seek, landing on the key frame before it.
-        if position.is_none_or(|p| target + 40 < p || target > p + 2_000) {
+        if position.is_none_or(|p| target + 40 < p || target > p + 1_500) {
             seek(target.saturating_sub(40))?;
             previous = None;
             pending = None;
@@ -1096,7 +1153,19 @@ fn shrink_to_edge(frame: Decoded, max_edge: u32) -> Decoded {
 }
 
 pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<RgbaFrame>> {
-    let video = VideoReader::open(movie)?;
+    let hardware = match times {
+        FrameTimes::At(times)
+            if !times.is_empty() && std::env::var_os("HEX_ANNOTATE_GPU_DECODE").is_some() =>
+        {
+            VideoReader::open_gpu(movie).ok()
+        }
+        _ => None,
+    };
+    let accelerated = hardware.is_some();
+    let video = match hardware {
+        Some(video) => video,
+        None => VideoReader::open(movie)?,
+    };
     let (requested, sampled): (Vec<u64>, bool) = match times {
         FrameTimes::At(times) => {
             if times.is_empty() {
@@ -1114,7 +1183,14 @@ pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<Rgba
     let mut order: Vec<usize> = (0..requested.len()).collect();
     order.sort_by_key(|&i| requested[i]);
     let sorted: Vec<u64> = order.iter().map(|&i| requested[i]).collect();
-    let decoded = video.at(&sorted, max_edge)?;
+    let decoded = match video.at(&sorted, max_edge) {
+        Ok(decoded) if !accelerated || decoded.len() == sorted.len() => decoded,
+        Err(error) if !accelerated => return Err(error),
+        _ => {
+            drop(video);
+            VideoReader::open(movie)?.at(&sorted, max_edge)?
+        }
+    };
     ensure!(
         !decoded.is_empty(),
         "No frames decoded from {}",
