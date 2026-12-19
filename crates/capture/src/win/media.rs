@@ -1077,7 +1077,7 @@ fn on_screen_at<S>(
     for &want in times {
         let target = want.min(duration_ms.saturating_sub(1));
         // Far ahead (or behind): seek, landing on the key frame before it.
-        if position.is_none_or(|p| target + 40 < p || target > p + 1_500) {
+        if position.is_none_or(|p| target + 40 < p || target > p + 2_000) {
             seek(target.saturating_sub(40))?;
             previous = None;
             pending = None;
@@ -1153,12 +1153,13 @@ fn shrink_to_edge(frame: Decoded, max_edge: u32) -> Decoded {
 }
 
 pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<RgbaFrame>> {
+    // Avoid D3D11 setup for thumbnails, single frames and periodic sampling.
     let hardware = match times {
-        FrameTimes::At(times)
-            if !times.is_empty() && std::env::var_os("HEX_ANNOTATE_GPU_DECODE").is_some() =>
-        {
-            VideoReader::open_gpu(movie).ok()
-        }
+        FrameTimes::At(times) if times.len() > 1 && max_edge == 0 => VideoReader::open_gpu(movie)
+            .inspect_err(|error| {
+                scrawl_log(format!("D3D11 reader unavailable, using CPU: {error:#}"));
+            })
+            .ok(),
         _ => None,
     };
     let accelerated = hardware.is_some();
@@ -1183,13 +1184,25 @@ pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<Rgba
     let mut order: Vec<usize> = (0..requested.len()).collect();
     order.sort_by_key(|&i| requested[i]);
     let sorted: Vec<u64> = order.iter().map(|&i| requested[i]).collect();
-    let decoded = match video.at(&sorted, max_edge) {
-        Ok(decoded) if !accelerated || decoded.len() == sorted.len() => decoded,
-        Err(error) if !accelerated => return Err(error),
-        _ => {
-            drop(video);
-            VideoReader::open(movie)?.at(&sorted, max_edge)?
-        }
+    let decoded = if accelerated {
+        video
+            .at(&sorted, max_edge)
+            .and_then(|frames| {
+                ensure!(
+                    frames.len() == sorted.len(),
+                    "decoded {} of {} frames",
+                    frames.len(),
+                    sorted.len()
+                );
+                Ok(frames)
+            })
+            .or_else(|error| {
+                scrawl_log(format!("D3D11 decoding failed, retrying on CPU: {error:#}"));
+                drop(video);
+                VideoReader::open(movie)?.at(&sorted, max_edge)
+            })?
+    } else {
+        video.at(&sorted, max_edge)?
     };
     ensure!(
         !decoded.is_empty(),
